@@ -22,7 +22,7 @@ jobs:
       ANDROID_BUILD_TOOLS: '36.0.0'
       ANDROID_NDK_VERSION: '29.0.14206865'
       EXPECTED_APPLICATION_ID: 'com.termux'
-      KEYSTORE_PATH: '${{ runner.temp }}/termux-release.jks'
+      KEYSTORE_PATH: '${{ github.workspace }}/termux-release.jks'
 
     steps:
       - name: Checkout official Termux source
