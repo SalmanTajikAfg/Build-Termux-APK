@@ -1,0 +1,149 @@
+name: Build Termux Signed Release APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: termux-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and sign Termux Release APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    env:
+      JAVA_VERSION: '17'
+      ANDROID_COMPILE_SDK: '36'
+      ANDROID_BUILD_TOOLS: '36.0.0'
+      ANDROID_NDK_VERSION: '29.0.14206865'
+      EXPECTED_APPLICATION_ID: 'com.termux'
+      KEYSTORE_PATH: '${{ runner.temp }}/termux-release.jks'
+
+    steps:
+      - name: Checkout official Termux source
+        uses: actions/checkout@v6
+        with:
+          repository: termux/termux-app
+          ref: master
+          fetch-depth: 1
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Android SDK and NDK
+        run: |
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-${ANDROID_COMPILE_SDK}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}" \
+            "ndk;${ANDROID_NDK_VERSION}"
+          yes | sdkmanager --licenses >/dev/null || true
+
+      - name: Configure Gradle
+        run: |
+          chmod +x ./gradlew
+          {
+            echo "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=768m -Dfile.encoding=UTF-8"
+            echo "org.gradle.daemon=false"
+            echo "org.gradle.parallel=false"
+            echo "org.gradle.workers.max=2"
+            echo "org.gradle.caching=true"
+          } >> gradle.properties
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+          cache-cleanup: on-success
+
+      - name: Check signing secrets
+        env:
+          KEYSTORE_B64: ${{ secrets.TERMUX_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.TERMUX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TERMUX_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.TERMUX_KEY_PASSWORD }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "::error::Missing TERMUX_KEYSTORE_BASE64 secret"; exit 1; }
+          test -n "$KEYSTORE_PASSWORD" || { echo "::error::Missing TERMUX_KEYSTORE_PASSWORD secret"; exit 1; }
+          test -n "$KEY_ALIAS" || { echo "::error::Missing TERMUX_KEY_ALIAS secret"; exit 1; }
+          test -n "$KEY_PASSWORD" || { echo "::error::Missing TERMUX_KEY_PASSWORD secret"; exit 1; }
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
+
+      - name: Build Release APK
+        run: |
+          ./gradlew --no-daemon --max-workers=2 --stacktrace assembleRelease
+
+      - name: Sign and verify APKs
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.TERMUX_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.TERMUX_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.TERMUX_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          APK_DIR="app/build/outputs/apk/release"
+          test -d "$APK_DIR" || { echo "::error::Release APK directory not found"; exit 1; }
+
+          mkdir -p artifacts
+          mapfile -t APKS < <(find "$APK_DIR" -type f -name '*.apk' ! -name '*-androidTest*' | sort)
+          test "${#APKS[@]}" -gt 0 || { echo "::error::No Release APK generated"; exit 1; }
+
+          for APK in "${APKS[@]}"; do
+            NAME="$(basename "$APK")"
+            OUT="artifacts/${NAME%.apk}-signed.apk"
+
+            "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass env:KEYSTORE_PASSWORD \
+              --key-pass env:KEY_PASSWORD \
+              --out "$OUT" "$APK"
+
+            "$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/apksigner" verify --verbose --print-certs "$OUT"
+            APP_ID="$("$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer" manifest application-id "$OUT")"
+            echo "$NAME -> applicationId=$APP_ID"
+            test "$APP_ID" = "$EXPECTED_APPLICATION_ID" || {
+              echo "::error::Unexpected applicationId: $APP_ID (expected $EXPECTED_APPLICATION_ID)"
+              exit 1
+            }
+          done
+
+          cd artifacts
+          sha256sum *.apk > SHA256SUMS.txt
+
+      - name: Upload signed Release APK
+        uses: actions/upload-artifact@v6
+        with:
+          name: termux-android13-release-signed
+          path: artifacts/*
+          if-no-files-found: error
+          retention-days: 30
+          compression-level: 0
+
+      - name: Release build summary
+        if: always()
+        run: |
+          {
+            echo "## Termux signed Release build"
+            echo "- Build task: assembleRelease"
+            echo "- Expected application ID: ${EXPECTED_APPLICATION_ID}"
+            echo "- Android compile SDK: ${ANDROID_COMPILE_SDK}"
+            echo "- Signing: GitHub Actions Secrets (keystore never committed)"
+            if [ -d artifacts ]; then
+              echo "### Output"
+              ls -lh artifacts
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
